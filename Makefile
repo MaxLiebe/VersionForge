@@ -1,5 +1,5 @@
 #---------------------------------------------------------------------------------
-# VersionForge - Switch 2 Game Version Manager
+# VersionForge - game version manager (Switch 2 homebrew for kaiHEN)
 # Built with ounce-devkit (libounce) for kaiHEN
 #---------------------------------------------------------------------------------
 .SUFFIXES:
@@ -10,7 +10,7 @@ endif
 
 APP_TITLE	:=	VersionForge
 APP_AUTHOR	:=	Amalox
-APP_VERSION	:=	2.0.1
+APP_VERSION	:=	2.1.0
 
 # Use libounce for Switch 2 NRO, fall back to libnx for dev builds
 ifneq ($(wildcard $(DEVKITPRO)/libounce/switch2_rules),)

@@ -2,7 +2,12 @@
 
 #include <switch.h>
 
-#define BACKUP_BASE_PATH "sdmc:/switch/VersionForge/backups"
+#define APP_DATA_PATH    "sdmc:/VersionForge"
+#define BACKUP_BASE_PATH APP_DATA_PATH "/backups"
+
+// Before 2.1.0 the data lived in /switch, where the folder showed up in the homebrew menu.
+#define OLD_APP_DATA_PATH    "sdmc:/switch/VersionForge"
+#define OLD_BACKUP_BASE_PATH OLD_APP_DATA_PATH "/backups"
 #define MAX_CONTENT_INFOS 64
 #define MAX_UPDATES 32
 #define NCA_READ_BUFFER_SIZE (1024 * 1024)
@@ -46,3 +51,6 @@ Result content_backup_update(u64 application_id, const UpdateEntry *entry);
 Result content_delete_update(u64 application_id, const UpdateEntry *entry);
 Result content_restore_update(u64 application_id, const UpdateEntry *backup);
 Result content_list_backups(u64 application_id, UpdateList *out);
+
+// Moves backups from OLD_BACKUP_BASE_PATH to BACKUP_BASE_PATH. Returns how many folders moved.
+int content_migrate_backups(void);

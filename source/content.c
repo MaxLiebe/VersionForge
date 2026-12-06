@@ -3,6 +3,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <switch.h>
 #include "content.h"
 #include "ns_record.h"
@@ -508,4 +509,62 @@ Result content_list_backups(u64 application_id, UpdateList *out) {
     }
     closedir(d);
     return 0;
+}
+
+#define MAX_MIGRATE_ENTRIES 256
+
+// Names in dir, skipping "." and "..". Collected first so renames don't disturb readdir.
+static int list_names(const char *dir, char names[][64], int max) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && n < max) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        if (strlen(ent->d_name) >= 64) continue;  // not a backup folder (title IDs and versions are short)
+        snprintf(names[n++], 64, "%.63s", ent->d_name);
+    }
+    closedir(d);
+    return n;
+}
+
+int content_migrate_backups(void) {
+    static char games[MAX_MIGRATE_ENTRIES][64];
+    static char versions[MAX_MIGRATE_ENTRIES][64];
+    int game_count = list_names(OLD_BACKUP_BASE_PATH, games, MAX_MIGRATE_ENTRIES);
+    if (game_count == 0) {
+        rmdir(OLD_BACKUP_BASE_PATH);
+        rmdir(OLD_APP_DATA_PATH);
+        return 0;
+    }
+
+    ensure_dirs(BACKUP_BASE_PATH);
+    int moved = 0;
+    char src[128], dst[128];
+
+    for (int i = 0; i < game_count; i++) {
+        snprintf(src, sizeof(src), OLD_BACKUP_BASE_PATH "/%.63s", games[i]);
+        snprintf(dst, sizeof(dst), BACKUP_BASE_PATH "/%.63s", games[i]);
+        if (rename(src, dst) == 0) {
+            moved++;
+            continue;
+        }
+
+        // The game already has a folder in the new place: move its versions one by one.
+        // A version that exists in both places stays where it is.
+        mkdir(dst, 0755);
+        int version_count = list_names(src, versions, MAX_MIGRATE_ENTRIES);
+        for (int j = 0; j < version_count; j++) {
+            char vsrc[200], vdst[200];
+            snprintf(vsrc, sizeof(vsrc), "%.127s/%.63s", src, versions[j]);
+            snprintf(vdst, sizeof(vdst), "%.127s/%.63s", dst, versions[j]);
+            if (rename(vsrc, vdst) == 0) moved++;
+        }
+        rmdir(src);
+    }
+
+    // Only removed when empty, so anything else in the old folder is left alone.
+    rmdir(OLD_BACKUP_BASE_PATH);
+    rmdir(OLD_APP_DATA_PATH);
+    return moved;
 }

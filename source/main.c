@@ -522,11 +522,11 @@ static void list_header(void *ctx) {
 static void show_about(void) {
     ui_screen("About");
     heading("VersionForge v" APP_VERSION);
-    ui_text("Downgrade Switch 2 games to 1.0.0 and restore their updates later.");
+    ui_text("Downgrade Switch and Switch 2 games to 1.0.0 and restore their updates later.");
     ui_text("Made by Amalox for kaiHEN. Released under the MIT license.");
     ui_printf("\n");
     ui_set_tabs(UI_TABS_LABEL);
-    ui_printf("Saved updates\t" COLOR_MUTED "sdmc:/switch/VersionForge/backups/" COLOR_RESET "\n");
+    ui_printf("Saved updates\t" COLOR_MUTED BACKUP_BASE_PATH "/" COLOR_RESET "\n");
     ui_set_tabs(NULL);
     ui_printf("\n");
     ui_text("Credits");
@@ -619,6 +619,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    content_migrate_backups();
     rc = app_list_get(&g_apps);
     if (R_FAILED(rc) || g_apps.count == 0) {
         ui_screen(NULL);
