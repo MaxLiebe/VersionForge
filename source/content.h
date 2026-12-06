@@ -1,0 +1,48 @@
+#pragma once
+
+#include <switch.h>
+
+#define BACKUP_BASE_PATH "sdmc:/switch/VersionForge/backups"
+#define MAX_CONTENT_INFOS 64
+#define MAX_UPDATES 32
+#define NCA_READ_BUFFER_SIZE (1024 * 1024)
+
+typedef struct {
+    NcmContentMetaKey key;
+    NcmStorageId storage;
+    char display_version[0x10];
+} UpdateEntry;
+
+typedef struct {
+    UpdateEntry entries[MAX_UPDATES];
+    s32 count;
+} UpdateList;
+
+static inline u64 patch_id_for(u64 application_id) {
+    return application_id | 0x800;
+}
+
+// Labels the progress bars use; main.c finishes the same step lines with ui_step_done.
+#define BACKUP_STEP_LABEL  "Saving the update to your SD card"
+#define RESTORE_STEP_LABEL "Reinstalling the update"
+
+// Returned by content_restore_update when the target storage is too full.
+#define CONTENT_RC_NO_SPACE MAKERESULT(Module_Libnx, 4000)
+
+// "3.0.3", or "update 7" when the update's own version string is unknown.
+void format_version(const UpdateEntry *e, char *out, size_t out_size);
+const char *storage_name(NcmStorageId storage);
+
+Result content_init(void);
+void content_exit(void);
+
+Result content_get_latest_key(u64 id, NcmContentMetaKey *out_key, NcmStorageId *out_storage);
+Result content_read_nacp(const NcmContentMetaKey *key, NcmStorageId storage, NacpStruct *out);
+
+Result content_list_updates(u64 application_id, UpdateList *out);
+Result content_update_size(const UpdateEntry *entry, u64 *out_bytes);
+Result content_sd_free_space(u64 *out_bytes);
+Result content_backup_update(u64 application_id, const UpdateEntry *entry);
+Result content_delete_update(u64 application_id, const UpdateEntry *entry);
+Result content_restore_update(u64 application_id, const UpdateEntry *backup);
+Result content_list_backups(u64 application_id, UpdateList *out);

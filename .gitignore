@@ -1,0 +1,12 @@
+# Build output
+build/
+*.nro
+*.nacp
+*.elf
+*.map
+
+# Console dumps from debugging; never publish these
+blacklist.json
+required_version_dump/
+
+.DS_Store

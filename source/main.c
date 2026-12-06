@@ -1,0 +1,640 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <switch.h>
+#include "ui.h"
+#include "app_list.h"
+#include "content.h"
+#include "blacklist.h"
+#include "launch_check.h"
+
+#define FIX_STEP_LABEL "Allowing this version to start"
+
+static AppList g_apps;
+
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const char *title;
+    const char **items;
+    int count;
+    int sel;
+    const int *tabs;
+    void (*info)(void *ctx);   // drawn above the items, every frame
+    void *ctx;
+    const char *hints;
+    u64 buttons;               // extra buttons that close the menu (A and B always do)
+} Menu;
+
+// Runs the menu until A, B or one of m->buttons is pressed; returns that button.
+static u64 menu_run(Menu *m) {
+    int hold = 0;
+    while (appletMainLoop()) {
+        ui_screen(m->title);
+        if (m->info) m->info(m->ctx);
+
+        int rows = ui_rows_left();
+        if (rows < 3) rows = 3;
+        if (m->sel >= m->count) m->sel = m->count - 1;
+        if (m->sel < 0) m->sel = 0;
+        int start = m->sel - rows / 2;
+        if (start > m->count - rows) start = m->count - rows;
+        if (start < 0) start = 0;
+        int end = start + rows < m->count ? start + rows : m->count;
+
+        ui_set_tabs(m->tabs);
+        for (int i = start; i < end; i++)
+            ui_printf("%s%s\n", i == m->sel ? UI_SELECTED : "", m->items[i]);
+        ui_set_tabs(NULL);
+
+        char pos[32] = "";
+        if (m->count > rows) snprintf(pos, sizeof(pos), "%d / %d", m->sel + 1, m->count);
+        ui_footer(m->hints, pos);
+        ui_present();
+
+        padUpdate(&g_pad);
+        u64 down = padGetButtonsDown(&g_pad);
+        u64 held = padGetButtons(&g_pad);
+
+        // Holding up/down scrolls after a short delay.
+        u64 nav = down;
+        if (held & (HidNpadButton_AnyUp | HidNpadButton_AnyDown)) {
+            if (++hold > 24 && hold % 4 == 0) nav |= held & (HidNpadButton_AnyUp | HidNpadButton_AnyDown);
+        } else {
+            hold = 0;
+        }
+
+        if (nav & HidNpadButton_AnyUp) m->sel = m->sel > 0 ? m->sel - 1 : m->count - 1;
+        if (nav & HidNpadButton_AnyDown) m->sel = m->sel < m->count - 1 ? m->sel + 1 : 0;
+        if (down & HidNpadButton_AnyLeft) m->sel = m->sel - rows > 0 ? m->sel - rows : 0;
+        if (down & HidNpadButton_AnyRight) m->sel = m->sel + rows < m->count - 1 ? m->sel + rows : m->count - 1;
+
+        u64 pressed = down & (m->buttons | HidNpadButton_A | HidNpadButton_B);
+        if (pressed & HidNpadButton_A) return HidNpadButton_A;
+        if (pressed & HidNpadButton_B) return HidNpadButton_B;
+        if (pressed) return pressed;
+    }
+    return HidNpadButton_B;
+}
+
+static void text_info(void *ctx) {
+    ui_printf("%s\n\n", (const char *)ctx);
+}
+
+static int pick_update(const char *title, const char *heading, const UpdateList *list) {
+    if (list->count == 1) return 0;
+
+    const char *items[MAX_UPDATES];
+    static char labels[MAX_UPDATES][96];
+    for (int i = 0; i < list->count; i++) {
+        char ver[32];
+        format_version(&list->entries[i], ver, sizeof(ver));
+        snprintf(labels[i], sizeof(labels[i]), "Update %s  " COLOR_MUTED "(%s)",
+            ver, storage_name(list->entries[i].storage));
+        items[i] = labels[i];
+    }
+
+    Menu m = {
+        .title = title, .items = items, .count = list->count,
+        .info = text_info, .ctx = (void *)heading,
+        .hints = BTN_A " Select      " BTN_B " Cancel",
+    };
+    return menu_run(&m) == HidNpadButton_A ? m.sel : -1;
+}
+
+// ---------------------------------------------------------------------------
+// Shared checks
+// ---------------------------------------------------------------------------
+
+// kaiHEN starts homebrew by taking over a game; that game's content must not be touched.
+static bool is_host_game(u64 application_id) {
+    u64 program_id = 0;
+    if (R_FAILED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)))
+        return false;
+    return (program_id & ~0xFFFULL) == (application_id & ~0xFFFULL);
+}
+
+static bool refuse_host_game(AppEntry *app) {
+    if (!is_host_game(app->application_id)) return false;
+    ui_screen(app->name);
+    ui_warn("This game can't be changed right now.");
+    ui_printf("\n");
+    ui_text("kaiHEN is running through this game, so its files are in use.");
+    ui_text("Close it, start kaiHEN from a different game, and try again.");
+    ui_wait_ok();
+    return true;
+}
+
+static void heading(const char *text) {
+    ui_printf(COLOR_ACCENT "%s" COLOR_RESET "\n\n", text);
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+static bool run_launch_fix(AppEntry *app) {
+    ui_step_start(FIX_STEP_LABEL);
+    u32 before = 0, after = 0;
+    Result rc = launch_required_reset(app->application_id, &before, &after);
+    bool ok = R_SUCCEEDED(rc) && after == 0;
+    ui_step_done(FIX_STEP_LABEL, ok);
+    if (R_FAILED(rc)) ui_error_code(rc);
+    return ok;
+}
+
+static void do_downgrade(AppEntry *app) {
+    if (refuse_host_game(app)) return;
+
+    ui_screen(app->name);
+    ui_note("Looking for the installed update...");
+    ui_present();
+
+    static UpdateList updates;
+    Result rc = content_list_updates(app->application_id, &updates);
+    if (updates.count == 0) {
+        ui_screen(app->name);
+        ui_error("VersionForge couldn't find an installed update for this game.");
+        if (R_FAILED(rc)) ui_error_code(rc);
+        ui_wait_ok();
+        return;
+    }
+
+    int idx = pick_update(app->name, "Which update should be removed?", &updates);
+    if (idx < 0) return;
+    UpdateEntry *entry = &updates.entries[idx];
+
+    char ver[32], size_text[32] = "", free_text[32] = "";
+    format_version(entry, ver, sizeof(ver));
+    u64 size = 0, free_space = 0;
+    bool size_known = R_SUCCEEDED(content_update_size(entry, &size));
+    bool free_known = R_SUCCEEDED(content_sd_free_space(&free_space));
+    ui_format_size(size, size_text, sizeof(size_text));
+    ui_format_size(free_space, free_text, sizeof(free_text));
+
+    ui_screen(app->name);
+    heading("Downgrade to 1.0.0?");
+    ui_text("Here's what happens:");
+    if (size_known)
+        ui_printf("   1.  Update %s is saved to your SD card " COLOR_MUTED "(%s)" COLOR_RESET ".\n", ver, size_text);
+    else
+        ui_printf("   1.  Update %s is saved to your SD card.\n", ver);
+    ui_text("   2.  The update is removed from the console.");
+    ui_text("   3.  The game is allowed to start on 1.0.0 without asking for the update.");
+    ui_printf("\n");
+    ui_text("You can put the update back any time with \"Restore update\".");
+    ui_printf("\n");
+    ui_warn("Save data from a newer version may not work on 1.0.0.");
+    ui_warn("Back up your saves first, for example with JKSV.");
+
+    if (size_known && free_known && free_space < size + 16 * 1024 * 1024) {
+        ui_printf("\n");
+        ui_error("There isn't enough free space on your SD card.");
+        ui_printf("It needs %s, but only %s is free.\n", size_text, free_text);
+        ui_wait_ok();
+        return;
+    }
+
+    if (!ui_confirm("Downgrade", "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Downgrading to 1.0.0");
+    ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+
+    ui_step_start(BACKUP_STEP_LABEL);
+    rc = content_backup_update(app->application_id, entry);
+    ui_step_done(BACKUP_STEP_LABEL, R_SUCCEEDED(rc));
+    if (R_FAILED(rc)) {
+        ui_printf("\n");
+        ui_error("The update couldn't be saved, so nothing was changed.");
+        ui_text("Check that your SD card has free space and is working.");
+        ui_error_code(rc);
+        ui_wait_ok();
+        return;
+    }
+
+    ui_step_start("Removing the update");
+    rc = content_delete_update(app->application_id, entry);
+    ui_step_done("Removing the update", R_SUCCEEDED(rc));
+    if (R_FAILED(rc)) {
+        ui_printf("\n");
+        ui_error("The update couldn't be removed. The game hasn't changed.");
+        ui_text("The backup on your SD card is complete, so you can try again.");
+        ui_error_code(rc);
+        app_entry_refresh(app);
+        ui_wait_ok();
+        return;
+    }
+
+    bool fixed = run_launch_fix(app);
+    app_entry_refresh(app);
+
+    ui_printf("\n");
+    ui_success("Done! The game is back on version 1.0.0.");
+    if (fixed) {
+        ui_note("If it still asks for an update, restart your console.");
+    } else {
+        ui_warn("The game may still ask for the update when you start it.");
+        ui_text("Restart your console, then choose \"Let this version start\" here.");
+    }
+    ui_wait_ok();
+}
+
+static void do_restore(AppEntry *app) {
+    if (refuse_host_game(app)) return;
+
+    static UpdateList backups;
+    content_list_backups(app->application_id, &backups);
+    if (backups.count == 0) {
+        ui_screen(app->name);
+        ui_error("There are no saved updates for this game on your SD card.");
+        ui_wait_ok();
+        return;
+    }
+
+    int idx = pick_update(app->name, "Which update should be restored?", &backups);
+    if (idx < 0) return;
+    UpdateEntry *entry = &backups.entries[idx];
+
+    char ver[32];
+    format_version(entry, ver, sizeof(ver));
+
+    ui_screen(app->name);
+    char title[64];
+    snprintf(title, sizeof(title), "Restore update %s?", ver);
+    heading(title);
+    ui_text("The saved update is reinstalled from your SD card.");
+    ui_text("The copy on your SD card is kept, so you can downgrade again later.");
+    if (!ui_confirm("Restore", "Cancel")) return;
+
+    ui_screen(app->name);
+    snprintf(title, sizeof(title), "Restoring update %s", ver);
+    heading(title);
+    ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+
+    ui_step_start(RESTORE_STEP_LABEL);
+    Result rc = content_restore_update(app->application_id, entry);
+    ui_step_done(RESTORE_STEP_LABEL, R_SUCCEEDED(rc));
+    app_entry_refresh(app);
+
+    ui_printf("\n");
+    if (rc == CONTENT_RC_NO_SPACE) {
+        ui_error("There isn't enough free space to reinstall the update.");
+        ui_printf("Free up space in %s and try again.\n", storage_name(entry->storage));
+    } else if (R_FAILED(rc)) {
+        ui_error("The update couldn't be reinstalled.");
+        ui_text("Your saved copy on the SD card hasn't changed, so you can try again.");
+        ui_error_code(rc);
+    } else {
+        ui_printf(COLOR_GREEN "Done! The game is on version %s again." COLOR_RESET "\n", ver);
+    }
+    ui_wait_ok();
+}
+
+static void do_launch_fix(AppEntry *app) {
+    ui_screen(app->name);
+    heading("Let this version start");
+    ui_text("This game was played with a newer update on this console, so the");
+    ui_text("console now asks for that update before the game can start.");
+    ui_printf("\n");
+    ui_text("VersionForge can clear that, so the installed version starts normally.");
+    ui_note("Playing with the newer update again brings the prompt back.");
+    if (!ui_confirm("Allow it", "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Let this version start");
+    bool ok = run_launch_fix(app);
+    app_entry_refresh(app);
+
+    ui_printf("\n");
+    if (ok) {
+        ui_success("Done! The game should start now.");
+        ui_note("If it still asks for an update, restart your console.");
+    } else {
+        ui_error("The console didn't accept the change.");
+        ui_text("Restart your console and try again.");
+    }
+    ui_wait_ok();
+}
+
+static void print_blacklist_line(u64 application_id) {
+    BlacklistStatus bl;
+    blacklist_check(application_id, &bl);
+
+    // The system uses whichever readable copy has the higher list version.
+    const BlacklistSource *active = NULL;
+    if (R_SUCCEEDED(bl.system.rc)) active = &bl.system;
+    if (R_SUCCEEDED(bl.bcat.rc) && (!active || bl.bcat.list_version > active->list_version))
+        active = &bl.bcat;
+
+    if (!active)
+        ui_printf("Nintendo blacklist\t" COLOR_MUTED "couldn't be read" COLOR_RESET "\n");
+    else if (active->record_count == 0)
+        ui_printf("Nintendo blacklist\tnot listed\n");
+    else if (active->required_version > 0)
+        ui_printf("Nintendo blacklist\t" COLOR_YELLOW "listed, needs update %ld" COLOR_RESET "\n",
+            active->required_version >> 16);
+    else
+        ui_printf("Nintendo blacklist\t" COLOR_YELLOW "listed (%s)" COLOR_RESET "\n", active->type);
+}
+
+static void do_details(AppEntry *app) {
+    ui_screen(app->name);
+    ui_note("Reading game details...");
+    ui_present();
+
+    static UpdateList updates, backups;
+    content_list_updates(app->application_id, &updates);
+    content_list_backups(app->application_id, &backups);
+    LaunchStatus ls;
+    launch_status_get(app->application_id, &ls);
+
+    ui_screen(app->name);
+    heading("Details");
+    ui_set_tabs(UI_TABS_LABEL);
+    ui_printf("Title ID\t%016lX\n", app->application_id);
+    ui_printf("Version\t%s\n", app->display_version[0] ? app->display_version : "unknown");
+
+    if (updates.count == 0) {
+        ui_printf("Installed update\tnone\n");
+    } else {
+        for (int i = 0; i < updates.count; i++) {
+            char ver[32];
+            format_version(&updates.entries[i], ver, sizeof(ver));
+            ui_printf("%s\t%s " COLOR_MUTED "(v%u, %s)" COLOR_RESET "\n", i ? "" : "Installed update",
+                ver, updates.entries[i].key.version, storage_name(updates.entries[i].storage));
+        }
+    }
+
+    if (backups.count == 0) {
+        ui_printf("Saved updates\tnone\n");
+    } else {
+        for (int i = 0; i < backups.count; i++) {
+            char ver[32];
+            format_version(&backups.entries[i], ver, sizeof(ver));
+            ui_printf("%s\t%s " COLOR_MUTED "(v%u)" COLOR_RESET "\n", i ? "" : "Saved updates",
+                ver, backups.entries[i].key.version);
+        }
+    }
+
+    ui_printf("\n");
+    if (R_SUCCEEDED(ls.check_rc))
+        ui_printf("Start check\t" COLOR_GREEN "OK" COLOR_RESET "\n");
+    else
+        ui_printf("Start check\t" COLOR_YELLOW "asks for an update" COLOR_RESET " " COLOR_MUTED "(%04u-%04u)" COLOR_RESET "\n",
+            2000 + R_MODULE(ls.check_rc), R_DESCRIPTION(ls.check_rc));
+
+    if (R_FAILED(ls.launch_rc))
+        ui_printf("Played with\t" COLOR_MUTED "unknown" COLOR_RESET "\n");
+    else if (ls.launch_required == 0)
+        ui_printf("Played with\tno update recorded\n");
+    else
+        ui_printf("Played with\tupdate %u " COLOR_MUTED "(v%u)" COLOR_RESET "\n",
+            ls.launch_required >> 16, ls.launch_required);
+
+    if (R_SUCCEEDED(ls.list_rc) && ls.list_required > 0)
+        ui_printf("Nintendo version list\trequires update %u\n", ls.list_required >> 16);
+    else
+        ui_printf("Nintendo version list\tno requirement\n");
+
+    print_blacklist_line(app->application_id);
+
+    if (!app->name_found) {
+        Result rc = app->lookup_rc[LOOKUP_NS_STORAGE];
+        ui_printf("Name lookup\t" COLOR_MUTED "failed (%04u-%04u)" COLOR_RESET "\n",
+            2000 + R_MODULE(rc), R_DESCRIPTION(rc));
+    }
+    ui_set_tabs(NULL);
+
+    ui_footer(BTN_B " Back", NULL);
+    ui_present();
+    while (appletMainLoop()) {
+        padUpdate(&g_pad);
+        if (padGetButtonsDown(&g_pad) & (HidNpadButton_A | HidNpadButton_B)) break;
+        svcSleepThread(16000000);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game screen
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    AppEntry *app;
+    bool start_ok;      // NS launch check passed
+} GameCtx;
+
+static void game_info(void *ctx) {
+    GameCtx *g = ctx;
+    AppEntry *a = g->app;
+
+    ui_set_tabs(UI_TABS_LABEL);
+    ui_printf("Version\t%s\n", a->display_version[0] ? a->display_version : "unknown");
+
+    if (a->has_update)
+        ui_printf("Status\tUpdate installed\n");
+    else if (app_needs_launch_fix(a))
+        ui_printf("Status\t" COLOR_YELLOW "Asks for an update before it starts" COLOR_RESET "\n");
+    else if (!g->start_ok)
+        ui_printf("Status\t" COLOR_YELLOW "Nintendo requires an update for this version" COLOR_RESET "\n");
+    else if (a->backup_count > 0)
+        ui_printf("Status\t" COLOR_GREEN "Downgraded, ready to play" COLOR_RESET "\n");
+    else
+        ui_printf("Status\tOriginal version\n");
+
+    if (a->backup_count > 0)
+        ui_printf("Saved updates\t%d on your SD card\n", a->backup_count);
+    ui_set_tabs(NULL);
+    ui_printf("\n");
+}
+
+enum { ACT_DOWNGRADE, ACT_RESTORE, ACT_FIX, ACT_DETAILS };
+
+static void show_game(AppEntry *app) {
+    GameCtx ctx = { .app = app };
+    int sel = 0;
+
+    while (appletMainLoop()) {
+        ctx.start_ok = R_SUCCEEDED(nsCheckApplicationLaunchVersion(app->application_id));
+
+        const char *items[4];
+        int actions[4];
+        int count = 0;
+        static char restore_label[64];
+
+        if (app->has_update) {
+            items[count] = "Downgrade to 1.0.0";
+            actions[count++] = ACT_DOWNGRADE;
+        } else if (app->backup_count > 0) {
+            static UpdateList backups;
+            content_list_backups(app->application_id, &backups);
+            char ver[32] = "";
+            if (backups.count == 1) format_version(&backups.entries[0], ver, sizeof(ver));
+            if (ver[0]) snprintf(restore_label, sizeof(restore_label), "Restore update %s", ver);
+            else snprintf(restore_label, sizeof(restore_label), "Restore an update");
+            items[count] = restore_label;
+            actions[count++] = ACT_RESTORE;
+        }
+        if (app_needs_launch_fix(app)) {
+            items[count] = "Let this version start";
+            actions[count++] = ACT_FIX;
+        }
+        items[count] = "Details";
+        actions[count++] = ACT_DETAILS;
+
+        Menu m = {
+            .title = app->name, .items = items, .count = count, .sel = sel,
+            .info = game_info, .ctx = &ctx,
+            .hints = BTN_A " Select      " BTN_B " Back",
+        };
+        if (menu_run(&m) != HidNpadButton_A) return;
+        sel = m.sel;
+
+        switch (actions[m.sel]) {
+            case ACT_DOWNGRADE: do_downgrade(app); sel = 0; break;
+            case ACT_RESTORE: do_restore(app); sel = 0; break;
+            case ACT_FIX: do_launch_fix(app); sel = 0; break;
+            case ACT_DETAILS: do_details(app); break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Home screen
+// ---------------------------------------------------------------------------
+
+static const char *list_status(const AppEntry *a) {
+    if (a->has_update) return COLOR_MUTED "Update installed";
+    if (app_needs_launch_fix(a)) return COLOR_YELLOW "Asks for update";
+    if (a->backup_count > 0) return COLOR_GREEN "Downgraded";
+    return COLOR_MUTED "Original";
+}
+
+static void list_header(void *ctx) {
+    (void)ctx;
+    ui_set_tabs(UI_TABS_GAMES);
+    ui_printf(COLOR_MUTED "Game\tVersion\tStatus" COLOR_RESET "\n");
+    ui_set_tabs(NULL);
+}
+
+static void show_about(void) {
+    ui_screen("About");
+    heading("VersionForge v" APP_VERSION);
+    ui_text("Downgrade Switch 2 games to 1.0.0 and restore their updates later.");
+    ui_text("Made by Amalox for kaiHEN. Released under the MIT license.");
+    ui_printf("\n");
+    ui_set_tabs(UI_TABS_LABEL);
+    ui_printf("Saved updates\t" COLOR_MUTED "sdmc:/switch/VersionForge/backups/" COLOR_RESET "\n");
+    ui_set_tabs(NULL);
+    ui_printf("\n");
+    ui_text("Credits");
+    ui_note("   stb_truetype by Sean Barrett (public domain)");
+    ui_note("   Launch version reset based on reset-launch-version by cainan-c (MIT)");
+    ui_note("   Built with ounce-devkit and libnx");
+    ui_wait_ok();
+}
+
+static void show_home(void) {
+    static const char *items[MAX_APPS];
+    static char labels[MAX_APPS][640];
+    int sel = 0;
+
+    while (appletMainLoop()) {
+        for (int i = 0; i < g_apps.count; i++) {
+            const AppEntry *a = &g_apps.entries[i];
+            snprintf(labels[i], sizeof(labels[i]), "%s\t%s\t%s",
+                a->name, a->display_version[0] ? a->display_version : "?", list_status(a));
+            items[i] = labels[i];
+        }
+
+        Menu m = {
+            .title = "Your games", .items = items, .count = g_apps.count, .sel = sel,
+            .tabs = UI_TABS_GAMES, .info = list_header,
+            .hints = BTN_A " Open      " BTN_Y " About      " BTN_PLUS " Exit",
+            .buttons = HidNpadButton_Plus | HidNpadButton_Y,
+        };
+        u64 btn = menu_run(&m);
+        sel = m.sel;
+
+        if (btn == HidNpadButton_A) show_game(&g_apps.entries[sel]);
+        else if (btn == HidNpadButton_Y) show_about();
+        else return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
+
+// Only used when the font or framebuffer can't start, so the error is still readable.
+static void fatal_console(Result rc) {
+    consoleInit(NULL);
+    printf("VersionForge v" APP_VERSION "\n\nThe screen couldn't be set up.\nError code: %04u-%04u\n\n"
+        "Press any button to exit.\n", 2000 + R_MODULE(rc), R_DESCRIPTION(rc));
+    consoleUpdate(NULL);
+    while (appletMainLoop()) {
+        padUpdate(&g_pad);
+        if (padGetButtonsDown(&g_pad)) break;
+        svcSleepThread(16000000);
+    }
+    consoleExit(NULL);
+}
+
+static void startup_error(const char *msg, Result rc) {
+    ui_screen(NULL);
+    ui_error(msg);
+    ui_text("Make sure VersionForge was started through kaiHEN.");
+    ui_error_code(rc);
+    ui_wait_ok();
+}
+
+int main(int argc, char *argv[]) {
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    padInitializeDefault(&g_pad);
+
+    Result rc = ui_init();
+    if (R_FAILED(rc)) {
+        fatal_console(rc);
+        return 1;
+    }
+
+    ui_screen(NULL);
+    ui_note("Loading your games...");
+    ui_present();
+
+    rc = app_list_init();
+    if (R_FAILED(rc)) {
+        startup_error("VersionForge couldn't read your games.", rc);
+        ui_exit();
+        return 1;
+    }
+
+    rc = content_init();
+    if (R_FAILED(rc)) {
+        startup_error("VersionForge couldn't access game storage.", rc);
+        app_list_exit();
+        ui_exit();
+        return 1;
+    }
+
+    rc = app_list_get(&g_apps);
+    if (R_FAILED(rc) || g_apps.count == 0) {
+        ui_screen(NULL);
+        if (R_FAILED(rc)) {
+            ui_error("VersionForge couldn't list your games.");
+            ui_error_code(rc);
+        } else {
+            ui_text("No games are installed.");
+        }
+        ui_wait_ok();
+    } else {
+        show_home();
+    }
+
+    content_exit();
+    app_list_exit();
+    ui_exit();
+    return 0;
+}
