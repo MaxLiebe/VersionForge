@@ -7,8 +7,10 @@
 #include "content.h"
 #include "blacklist.h"
 #include "launch_check.h"
+#include "version_list.h"
 
 #define FIX_STEP_LABEL "Allowing this version to start"
+#define HIDE_STEP_LABEL "Updating the version list"
 
 static AppList g_apps;
 
@@ -132,6 +134,7 @@ static void heading(const char *text) {
 }
 
 static void explain_blacklist(const BlacklistEntry *bl);
+static void do_hide_notice(AppEntry *app, bool after_downgrade);
 
 // ---------------------------------------------------------------------------
 // Actions
@@ -253,6 +256,11 @@ static void do_downgrade(AppEntry *app) {
         ui_text("Restart your console, then choose \"Let this version start\" here.");
     }
     ui_wait_ok();
+
+    // Asked on its own screen: the result above already fills most of the console's 11 rows.
+    // Not for blacklisted games, which won't start until the blacklist entry is cleared anyway.
+    if (app_update_offered(app) && !app_blacklisted(app))
+        do_hide_notice(app, true);
 }
 
 static void do_restore(AppEntry *app) {
@@ -340,6 +348,43 @@ static void blacklist_text(const BlacklistEntry *bl, char *out, size_t out_size)
         snprintf(out, out_size, "listed (%s)", bl->type);
 }
 
+// after_downgrade: asked right after a downgrade instead of picked from the game's menu.
+static void do_hide_notice(AppEntry *app, bool after_downgrade) {
+    ui_screen(app->name);
+    heading(after_downgrade ? "Also hide the update notice?" : "Hide the update notice?");
+    ui_printf("When this game starts, the console offers update %u, because Nintendo's\n",
+        app->list_available >> 16);
+    ui_text("version list says it exists. VersionForge can edit that list so the");
+    ui_text("console sees the installed version as the newest.");
+    ui_printf("\n");
+    ui_note("Only this game's entry changes. A copy of the original list is saved");
+    ui_note("to your SD card first.");
+    ui_warn("Connecting to Nintendo's servers may bring the notice back.");
+    ui_warn("You can hide it again here when that happens.");
+    if (!ui_confirm("Hide it", after_downgrade ? "Not now" : "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Hiding the update notice");
+    ui_step_start(HIDE_STEP_LABEL);
+    Result rc = version_list_hide_update(app->application_id, app->installed_version);
+    ui_step_done(HIDE_STEP_LABEL, R_SUCCEEDED(rc));
+    app_entry_refresh(app);
+
+    ui_printf("\n");
+    if (R_SUCCEEDED(rc)) {
+        ui_success("Done! The console no longer knows about the newer update.");
+        ui_note("If the notice still shows, restart your console.");
+    } else if (rc == VERSION_LIST_RC_NOT_LISTED) {
+        ui_text("This game isn't in the version list, so there's no notice to hide.");
+    } else {
+        ui_error("The version list couldn't be changed.");
+        ui_text("The console gets a fresh list the next time it connects to Nintendo's servers.");
+        ui_note("The list from before is saved in " VERSION_LIST_BACKUP_PATH ".");
+        ui_error_code(rc);
+    }
+    ui_wait_ok();
+}
+
 static void print_blacklist_line(const BlacklistEntry *bl) {
     char text[80];
     if (!bl->readable) {
@@ -417,10 +462,15 @@ static void do_details(AppEntry *app) {
         ui_printf("Played with\tupdate %u " COLOR_MUTED "(v%u)" COLOR_RESET "\n",
             ls.launch_required >> 16, ls.launch_required);
 
-    if (R_SUCCEEDED(ls.list_rc) && ls.list_required > 0)
-        ui_printf("Nintendo version list\trequires update %u\n", ls.list_required >> 16);
+    if (R_FAILED(ls.list_rc))
+        ui_printf("Nintendo version list\tnot listed\n");
+    else if (ls.list_required > 0)
+        ui_printf("Nintendo version list\tnewest update %u, requires update %u\n",
+            ls.list_latest >> 16, ls.list_required >> 16);
+    else if (ls.list_latest > 0)
+        ui_printf("Nintendo version list\tnewest update %u\n", ls.list_latest >> 16);
     else
-        ui_printf("Nintendo version list\tno requirement\n");
+        ui_printf("Nintendo version list\tno updates\n");
 
     print_blacklist_line(&app->blacklist);
 
@@ -500,14 +550,14 @@ static void game_info(void *ctx) {
     }
 }
 
-enum { ACT_DOWNGRADE, ACT_RESTORE, ACT_FIX, ACT_DETAILS };
+enum { ACT_DOWNGRADE, ACT_RESTORE, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS };
 
 static void show_game(AppEntry *app) {
     int sel = 0;
 
     while (appletMainLoop()) {
-        const char *items[4];
-        int actions[4];
+        const char *items[5];
+        int actions[5];
         int count = 0;
         static char restore_label[64];
 
@@ -528,6 +578,10 @@ static void show_game(AppEntry *app) {
             items[count] = "Let this version start";
             actions[count++] = ACT_FIX;
         }
+        if (app_update_offered(app) && !app->has_update) {
+            items[count] = "Hide the update notice";
+            actions[count++] = ACT_HIDE_NOTICE;
+        }
         items[count] = "Details";
         actions[count++] = ACT_DETAILS;
 
@@ -543,6 +597,7 @@ static void show_game(AppEntry *app) {
             case ACT_DOWNGRADE: do_downgrade(app); sel = 0; break;
             case ACT_RESTORE: do_restore(app); sel = 0; break;
             case ACT_FIX: do_launch_fix(app); sel = 0; break;
+            case ACT_HIDE_NOTICE: do_hide_notice(app, false); sel = 0; break;
             case ACT_DETAILS: do_details(app); break;
         }
     }

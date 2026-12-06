@@ -28,6 +28,8 @@ typedef struct {
     bool content_found;        // game files found in system memory, on the SD card or on a game card
     bool on_game_card;         // the base game is on the inserted game card
     BlacklistEntry blacklist;
+    bool list_found;           // the game has an entry in Nintendo's version list
+    u32 list_available;        // newest update the version list knows of (raw version)
 } AppEntry;
 
 typedef struct {
@@ -45,6 +47,11 @@ void app_entry_refresh(AppEntry *e);
 // True when the console's launch-required version is above what is installed.
 static inline bool app_needs_launch_fix(const AppEntry *e) {
     return e->launch_required > e->installed_version;
+}
+
+// True when the console offers a newer update ("A new update is available") at launch.
+static inline bool app_update_offered(const AppEntry *e) {
+    return e->list_found && e->list_available > e->installed_version;
 }
 
 // True when Nintendo's blacklist stops the installed version from starting.

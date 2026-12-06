@@ -7,6 +7,7 @@ A Switch 2 homebrew app for kaiHEN that downgrades installed games to version 1.
 - **Downgrade to 1.0.0:** saves the installed update to your SD card, removes it, and lets the game start on 1.0.0 without the "update required" prompt.
 - **Restore an update:** reinstalls a saved update from your SD card.
 - **Let this version start:** clears the "update required" prompt for a game that was already downgraded some other way.
+- **Hide the update notice:** stops the "A new update is available" message when a downgraded game starts, by editing Nintendo's version list on the console. Offered right after a downgrade.
 
 ## Screenshots
 
@@ -46,7 +47,7 @@ The game kaiHEN is running through can't be changed while it's in use. To change
 - **Upgrading from 2.0.x:** backups in the old `sdmc:/switch/VersionForge/backups/` folder are moved to the new folder automatically the first time you open 2.1.0.
 - **If a game still asks for an update** after downgrading, restart the console. If it keeps asking, open the game in VersionForge and choose **Let this version start**.
 - **Playing with the newer update again** makes the console require it again. Downgrading again clears it.
-- **"A new update is available"** when you start a game online is Nintendo's normal update offer, not a block: choose **Start Software**. Turn off automatic software updates in System Settings so the console doesn't download the update again by itself.
+- **"A new update is available"** is Nintendo's normal update offer, not a block: **Start Software** starts the game as it is. **Hide the update notice** stops the message by telling the console the installed version is the newest. Only that game's entry in the version list changes, and the original list is saved to `sdmc:/VersionForge/version_list_backup.bin` first. Connecting to Nintendo's servers may bring the notice back; hide it again when that happens. Turning off automatic software updates in System Settings keeps the console from downloading the update again by itself.
 - **Some games are blocked by Nintendo's blacklist** below a certain update (Tears of the Kingdom, for example). VersionForge shows this as **Blacklisted** and warns you before a downgrade, but it can't change the blacklist itself. Clear the game's entry with a blacklist tool so 1.0.0 can start.
 - **Files not found** means VersionForge can't find the game in system memory, on the SD card or on a game card. Insert the game card, or download an archived game again, and reopen VersionForge.
 

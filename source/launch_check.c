@@ -1,6 +1,7 @@
 #include <string.h>
 #include <switch.h>
 #include "launch_check.h"
+#include "version_list.h"
 
 #define NS_CMD_PUSH_LAUNCH_VERSION 36
 
@@ -15,8 +16,7 @@ void launch_status_get(u64 application_id, LaunchStatus *out) {
     }
 
     AvmVersionListEntry entry;
-    memset(&entry, 0, sizeof(entry));
-    out->list_rc = avmGetVersionListEntry(application_id, &entry);
+    out->list_rc = version_list_get(application_id, &entry);
     if (R_SUCCEEDED(out->list_rc)) {
         out->list_latest = entry.version;
         out->list_required = entry.required;

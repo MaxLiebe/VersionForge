@@ -6,6 +6,7 @@
 #include <switch.h>
 #include "app_list.h"
 #include "content.h"
+#include "version_list.h"
 
 #define NACP_COMPRESSED_LANG_COUNT 32
 
@@ -162,6 +163,12 @@ static void load_entry(AppEntry *e, NsApplicationControlData *ctrl, NacpStruct *
 
     if (R_FAILED(avmGetLaunchRequiredVersion(id, &e->launch_required)))
         e->launch_required = 0;
+
+    AvmVersionListEntry list_entry;
+    if (R_SUCCEEDED(version_list_get(id, &list_entry))) {
+        e->list_found = true;
+        e->list_available = list_entry.version;
+    }
 
     static UpdateList backups;
     content_list_backups(id, &backups);
