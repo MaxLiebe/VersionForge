@@ -8,6 +8,19 @@ A Switch 2 homebrew app for kaiHEN that downgrades installed games to version 1.
 - **Restore an update:** reinstalls a saved update from your SD card.
 - **Let this version start:** clears the "update required" prompt for a game that was already downgraded some other way.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/home.png" alt="Game list with versions and status"><br><sub>Your games, with their version and status</sub></td>
+    <td align="center"><img src="docs/screenshots/confirm.png" alt="Downgrade summary before confirming"><br><sub>What a downgrade will do, before anything changes</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/progress.png" alt="Saving the update to the SD card"><br><sub>Saving the update to your SD card</sub></td>
+    <td align="center"><img src="docs/screenshots/done.png" alt="Downgrade finished"><br><sub>Back on 1.0.0 and ready to play</sub></td>
+  </tr>
+</table>
+
 ## Requirements
 
 - A Switch 2 running kaiHEN (VersionForge is a Switch 2 homebrew app and doesn't run on the original Switch)
