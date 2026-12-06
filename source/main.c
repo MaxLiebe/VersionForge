@@ -131,6 +131,8 @@ static void heading(const char *text) {
     ui_printf(COLOR_ACCENT "%s" COLOR_RESET "\n\n", text);
 }
 
+static void explain_blacklist(const BlacklistEntry *bl);
+
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
@@ -174,20 +176,26 @@ static void do_downgrade(AppEntry *app) {
     ui_format_size(size, size_text, sizeof(size_text));
     ui_format_size(free_space, free_text, sizeof(free_text));
 
+    // At most 11 lines: that's all the console shows above the footer.
+    bool blacklisted = blacklist_blocks(&app->blacklist, 0);
     ui_screen(app->name);
     heading("Downgrade to 1.0.0?");
-    ui_text("Here's what happens:");
     if (size_known)
         ui_printf("   1.  Update %s is saved to your SD card " COLOR_MUTED "(%s)" COLOR_RESET ".\n", ver, size_text);
     else
         ui_printf("   1.  Update %s is saved to your SD card.\n", ver);
     ui_text("   2.  The update is removed from the console.");
-    ui_text("   3.  The game is allowed to start on 1.0.0 without asking for the update.");
+    if (blacklisted)
+        ui_text("   3.  The update prompt is cleared, but Nintendo's blacklist still blocks 1.0.0.");
+    else
+        ui_text("   3.  The game is allowed to start on 1.0.0 without asking for the update.");
     ui_printf("\n");
     ui_text("You can put the update back any time with \"Restore update\".");
     ui_printf("\n");
     ui_warn("Save data from a newer version may not work on 1.0.0.");
     ui_warn("Back up your saves first, for example with JKSV.");
+    if (blacklisted)
+        ui_warn("Clear its blacklist entry with a blacklist tool, or 1.0.0 won't start.");
 
     if (size_known && free_known && free_space < size + 16 * 1024 * 1024) {
         ui_printf("\n");
@@ -202,6 +210,9 @@ static void do_downgrade(AppEntry *app) {
     ui_screen(app->name);
     heading("Downgrading to 1.0.0");
     ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+
+    // Without the update a physical game may have no readable name, so keep it with the backup.
+    if (app->name_found) content_save_name(app->application_id, app->name);
 
     ui_step_start(BACKUP_STEP_LABEL);
     rc = content_backup_update(app->application_id, entry);
@@ -233,7 +244,9 @@ static void do_downgrade(AppEntry *app) {
 
     ui_printf("\n");
     ui_success("Done! The game is back on version 1.0.0.");
-    if (fixed) {
+    if (app_blacklisted(app)) {
+        ui_warn("It won't start until its Nintendo blacklist entry is cleared.");
+    } else if (fixed) {
         ui_note("If it still asks for an update, restart your console.");
     } else {
         ui_warn("The game may still ask for the update when you start it.");
@@ -319,25 +332,34 @@ static void do_launch_fix(AppEntry *app) {
     ui_wait_ok();
 }
 
-static void print_blacklist_line(u64 application_id) {
-    BlacklistStatus bl;
-    blacklist_check(application_id, &bl);
-
-    // The system uses whichever readable copy has the higher list version.
-    const BlacklistSource *active = NULL;
-    if (R_SUCCEEDED(bl.system.rc)) active = &bl.system;
-    if (R_SUCCEEDED(bl.bcat.rc) && (!active || bl.bcat.list_version > active->list_version))
-        active = &bl.bcat;
-
-    if (!active)
-        ui_printf("Nintendo blacklist\t" COLOR_MUTED "couldn't be read" COLOR_RESET "\n");
-    else if (active->record_count == 0)
-        ui_printf("Nintendo blacklist\tnot listed\n");
-    else if (active->required_version > 0)
-        ui_printf("Nintendo blacklist\t" COLOR_YELLOW "listed, needs update %ld" COLOR_RESET "\n",
-            active->required_version >> 16);
+// "needs update 6", or "listed (type)" when the entry names no version.
+static void blacklist_text(const BlacklistEntry *bl, char *out, size_t out_size) {
+    if (bl->required_version > 0)
+        snprintf(out, out_size, "needs update %ld", bl->required_version >> 16);
     else
-        ui_printf("Nintendo blacklist\t" COLOR_YELLOW "listed (%s)" COLOR_RESET "\n", active->type);
+        snprintf(out, out_size, "listed (%s)", bl->type);
+}
+
+static void print_blacklist_line(const BlacklistEntry *bl) {
+    char text[80];
+    if (!bl->readable) {
+        ui_printf("Nintendo blacklist\t" COLOR_MUTED "couldn't be read" COLOR_RESET "\n");
+    } else if (!bl->listed) {
+        ui_printf("Nintendo blacklist\tnot listed\n");
+    } else {
+        blacklist_text(bl, text, sizeof(text));
+        ui_printf("Nintendo blacklist\t" COLOR_YELLOW "%s" COLOR_RESET "\n", text);
+    }
+}
+
+// Two lines: the console shows only 11 rows of text, so the game screen has little room.
+static void explain_blacklist(const BlacklistEntry *bl) {
+    if (bl->required_version > 0)
+        ui_printf("Nintendo's blacklist blocks this game below update %ld, and VersionForge\n",
+            bl->required_version >> 16);
+    else
+        ui_text("Nintendo's blacklist blocks this game, and VersionForge");
+    ui_text("can't change that. Clear the entry with a blacklist tool so 1.0.0 starts.");
 }
 
 static void do_details(AppEntry *app) {
@@ -351,8 +373,8 @@ static void do_details(AppEntry *app) {
     LaunchStatus ls;
     launch_status_get(app->application_id, &ls);
 
+    // No heading: the console shows 11 rows, and these 11 lines fill them.
     ui_screen(app->name);
-    heading("Details");
     ui_set_tabs(UI_TABS_LABEL);
     ui_printf("Title ID\t%016lX\n", app->application_id);
     ui_printf("Version\t%s\n", app->display_version[0] ? app->display_version : "unknown");
@@ -383,7 +405,8 @@ static void do_details(AppEntry *app) {
     if (R_SUCCEEDED(ls.check_rc))
         ui_printf("Start check\t" COLOR_GREEN "OK" COLOR_RESET "\n");
     else
-        ui_printf("Start check\t" COLOR_YELLOW "asks for an update" COLOR_RESET " " COLOR_MUTED "(%04u-%04u)" COLOR_RESET "\n",
+        // Informational only: this fails on downgraded games too, even when they start fine.
+        ui_printf("Start check\t" COLOR_MUTED "didn't pass (%04u-%04u)" COLOR_RESET "\n",
             2000 + R_MODULE(ls.check_rc), R_DESCRIPTION(ls.check_rc));
 
     if (R_FAILED(ls.launch_rc))
@@ -399,7 +422,14 @@ static void do_details(AppEntry *app) {
     else
         ui_printf("Nintendo version list\tno requirement\n");
 
-    print_blacklist_line(app->application_id);
+    print_blacklist_line(&app->blacklist);
+
+    if (app->on_game_card)
+        ui_printf("Game files\ton the game card\n");
+    else if (app->content_found)
+        ui_printf("Game files\tfound\n");
+    else
+        ui_printf("Game files\t" COLOR_YELLOW "not found" COLOR_RESET "\n");
 
     if (!app->name_found) {
         Result rc = app->lookup_rc[LOOKUP_NS_STORAGE];
@@ -421,44 +451,61 @@ static void do_details(AppEntry *app) {
 // Game screen
 // ---------------------------------------------------------------------------
 
-typedef struct {
-    AppEntry *app;
-    bool start_ok;      // NS launch check passed
-} GameCtx;
-
+// NS's own launch check isn't used here: it keeps failing on downgraded games that start fine
+// once the launch version is reset. The real blockers each have their own status below.
 static void game_info(void *ctx) {
-    GameCtx *g = ctx;
-    AppEntry *a = g->app;
+    AppEntry *a = ctx;
+
+    // Blacklisted at 1.0.0 matters before a downgrade too, not only once it's done.
+    bool blacklisted_original = blacklist_blocks(&a->blacklist, 0);
 
     ui_set_tabs(UI_TABS_LABEL);
     ui_printf("Version\t%s\n", a->display_version[0] ? a->display_version : "unknown");
 
     if (a->has_update)
         ui_printf("Status\tUpdate installed\n");
+    else if (!a->content_found)
+        ui_printf("Status\t" COLOR_YELLOW "Game files not found" COLOR_RESET "\n");
     else if (app_needs_launch_fix(a))
         ui_printf("Status\t" COLOR_YELLOW "Asks for an update before it starts" COLOR_RESET "\n");
-    else if (!g->start_ok)
-        ui_printf("Status\t" COLOR_YELLOW "Nintendo requires an update for this version" COLOR_RESET "\n");
+    else if (app_blacklisted(a))
+        ui_printf("Status\t" COLOR_YELLOW "Blocked by Nintendo's blacklist" COLOR_RESET "\n");
     else if (a->backup_count > 0)
         ui_printf("Status\t" COLOR_GREEN "Downgraded, ready to play" COLOR_RESET "\n");
     else
         ui_printf("Status\tOriginal version\n");
 
+    if (a->blacklist.listed) {
+        char text[80];
+        blacklist_text(&a->blacklist, text, sizeof(text));
+        ui_printf("Nintendo blacklist\t" COLOR_YELLOW "%s" COLOR_RESET "\n", text);
+    }
     if (a->backup_count > 0)
         ui_printf("Saved updates\t%d on your SD card\n", a->backup_count);
     ui_set_tabs(NULL);
     ui_printf("\n");
+
+    if (!a->content_found) {
+        ui_text("VersionForge can't find this game in system memory, on the SD card or");
+        ui_text("on a game card, so there's nothing it can change.");
+        ui_note("Game card? Insert it and open VersionForge again.");
+        ui_note("Archived? Download the game again first.");
+        ui_printf("\n");
+    } else if (blacklisted_original) {
+        explain_blacklist(&a->blacklist);
+        ui_printf("\n");
+    } else if (!a->has_update && a->backup_count == 0) {
+        ui_note("No update is installed, so there's nothing to downgrade.");
+        ui_printf("\n");
+    }
 }
 
 enum { ACT_DOWNGRADE, ACT_RESTORE, ACT_FIX, ACT_DETAILS };
 
 static void show_game(AppEntry *app) {
-    GameCtx ctx = { .app = app };
     int sel = 0;
 
     while (appletMainLoop()) {
-        ctx.start_ok = R_SUCCEEDED(nsCheckApplicationLaunchVersion(app->application_id));
-
         const char *items[4];
         int actions[4];
         int count = 0;
@@ -486,7 +533,7 @@ static void show_game(AppEntry *app) {
 
         Menu m = {
             .title = app->name, .items = items, .count = count, .sel = sel,
-            .info = game_info, .ctx = &ctx,
+            .info = game_info, .ctx = app,
             .hints = BTN_A " Select      " BTN_B " Back",
         };
         if (menu_run(&m) != HidNpadButton_A) return;
@@ -507,7 +554,9 @@ static void show_game(AppEntry *app) {
 
 static const char *list_status(const AppEntry *a) {
     if (a->has_update) return COLOR_MUTED "Update installed";
+    if (!a->content_found) return COLOR_YELLOW "Files not found";
     if (app_needs_launch_fix(a)) return COLOR_YELLOW "Asks for update";
+    if (app_blacklisted(a)) return COLOR_YELLOW "Blacklisted";
     if (a->backup_count > 0) return COLOR_GREEN "Downgraded";
     return COLOR_MUTED "Original";
 }

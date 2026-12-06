@@ -1,6 +1,7 @@
 #pragma once
 
 #include <switch.h>
+#include "blacklist.h"
 
 #define MAX_APPS 256
 
@@ -24,6 +25,9 @@ typedef struct {
     u32 installed_version;     // raw version of the installed update, 0 for the base game
     u32 launch_required;       // console's launch-required version (0 if unknown)
     int backup_count;          // complete update backups on the SD card
+    bool content_found;        // game files found in system memory, on the SD card or on a game card
+    bool on_game_card;         // the base game is on the inserted game card
+    BlacklistEntry blacklist;
 } AppEntry;
 
 typedef struct {
@@ -41,4 +45,9 @@ void app_entry_refresh(AppEntry *e);
 // True when the console's launch-required version is above what is installed.
 static inline bool app_needs_launch_fix(const AppEntry *e) {
     return e->launch_required > e->installed_version;
+}
+
+// True when Nintendo's blacklist stops the installed version from starting.
+static inline bool app_blacklisted(const AppEntry *e) {
+    return blacklist_blocks(&e->blacklist, e->installed_version);
 }

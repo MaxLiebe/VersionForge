@@ -105,20 +105,31 @@ static Result read_file(const char *path, void **out_data, size_t *out_size) {
     return 0;
 }
 
+static Result open_storage(Storage *s) {
+    Result rc = ncmOpenContentStorage(&s->cs, s->id);
+    if (R_SUCCEEDED(rc)) {
+        rc = ncmOpenContentMetaDatabase(&s->db, s->id);
+        if (R_FAILED(rc)) ncmContentStorageClose(&s->cs);
+    }
+    s->open = R_SUCCEEDED(rc);
+    return rc;
+}
+
+static void close_storage(Storage *s) {
+    if (!s->open) return;
+    ncmContentMetaDatabaseClose(&s->db);
+    ncmContentStorageClose(&s->cs);
+    s->open = false;
+}
+
 Result content_init(void) {
     Result rc = ncmInitialize();
     if (R_FAILED(rc)) return rc;
 
     Result last = 0;
     for (size_t i = 0; i < NUM_STORAGES; i++) {
-        Storage *s = &g_storages[i];
-        rc = ncmOpenContentStorage(&s->cs, s->id);
-        if (R_SUCCEEDED(rc)) {
-            rc = ncmOpenContentMetaDatabase(&s->db, s->id);
-            if (R_FAILED(rc)) ncmContentStorageClose(&s->cs);
-        }
-        if (R_SUCCEEDED(rc)) s->open = true;
-        else last = rc;
+        rc = open_storage(&g_storages[i]);
+        if (R_FAILED(rc)) last = rc;
     }
 
     if (!first_open_storage()) {
@@ -131,13 +142,8 @@ Result content_init(void) {
 
 void content_exit(void) {
     if (!g_initialized) return;
-    for (size_t i = 0; i < NUM_STORAGES; i++) {
-        Storage *s = &g_storages[i];
-        if (!s->open) continue;
-        ncmContentMetaDatabaseClose(&s->db);
-        ncmContentStorageClose(&s->cs);
-        s->open = false;
-    }
+    for (size_t i = 0; i < NUM_STORAGES; i++)
+        close_storage(&g_storages[i]);
     ncmExit();
     g_initialized = false;
 }
@@ -163,10 +169,33 @@ Result content_get_latest_key(u64 id, NcmContentMetaKey *out_key, NcmStorageId *
     return found ? 0 : last;
 }
 
+// The card is opened per call, since it can be inserted or removed while the app runs.
+Result content_get_game_card_key(u64 application_id, NcmContentMetaKey *out_key) {
+    if (!g_initialized) return RC_NOT_FOUND;
+    NcmContentMetaDatabase db;
+    Result rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_GameCard);  // fails without a card
+    if (R_FAILED(rc)) return rc;
+    rc = ncmContentMetaDatabaseGetLatestContentMetaKey(&db, out_key, application_id);
+    ncmContentMetaDatabaseClose(&db);
+    return rc;
+}
+
+static Result read_nacp_from(Storage *s, const NcmContentMetaKey *key, NacpStruct *out);
+
 Result content_read_nacp(const NcmContentMetaKey *key, NcmStorageId storage, NacpStruct *out) {
     Storage *s = get_storage(storage);
-    if (!s) return RC_NOT_FOUND;
+    if (s) return read_nacp_from(s, key, out);
+    if (storage != NcmStorageId_GameCard || !g_initialized) return RC_NOT_FOUND;
 
+    Storage card = { .id = NcmStorageId_GameCard };
+    Result rc = open_storage(&card);
+    if (R_FAILED(rc)) return rc;
+    rc = read_nacp_from(&card, key, out);
+    close_storage(&card);
+    return rc;
+}
+
+static Result read_nacp_from(Storage *s, const NcmContentMetaKey *key, NacpStruct *out) {
     NcmContentInfo infos[MAX_CONTENT_INFOS];
     s32 info_count = 0;
     Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &info_count, infos, MAX_CONTENT_INFOS, key, 0);
@@ -509,6 +538,38 @@ Result content_list_backups(u64 application_id, UpdateList *out) {
     }
     closedir(d);
     return 0;
+}
+
+static void make_name_path(u64 application_id, char *out, size_t out_size) {
+    snprintf(out, out_size, BACKUP_BASE_PATH "/%016lX/name.txt", application_id);
+}
+
+void content_save_name(u64 application_id, const char *name) {
+    char dir[256], path[256];
+    snprintf(dir, sizeof(dir), BACKUP_BASE_PATH "/%016lX", application_id);
+    make_name_path(application_id, path, sizeof(path));
+    ensure_dirs(dir);
+    write_file(path, name, strlen(name));
+}
+
+bool content_has_saved_name(u64 application_id) {
+    char path[256];
+    struct stat st;
+    make_name_path(application_id, path, sizeof(path));
+    return stat(path, &st) == 0;
+}
+
+bool content_load_name(u64 application_id, char *out, size_t out_size) {
+    char path[256];
+    make_name_path(application_id, path, sizeof(path));
+    void *data = NULL;
+    size_t size = 0;
+    if (R_FAILED(read_file(path, &data, &size))) return false;
+    size_t n = size < out_size - 1 ? size : out_size - 1;
+    memcpy(out, data, n);
+    out[n] = '\0';
+    free(data);
+    return out[0] != '\0';
 }
 
 #define MAX_MIGRATE_ENTRIES 256

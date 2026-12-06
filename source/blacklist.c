@@ -16,8 +16,12 @@
 #define MOUNT_DATA        "vfbldata"
 #define MOUNT_SAVE        "vfblsave"
 
-#define RC_NOT_FOUND MAKERESULT(Module_Libnx, LibnxError_NotFound)
-#define RC_IO        MAKERESULT(Module_Libnx, LibnxError_IoError)
+typedef struct {
+    long list_version;      // top-level "version", -1 if missing
+    int record_count;       // records naming this application
+    char type[48];          // "type" of the first matching record
+    long required_version;  // its application.version, -1 if absent
+} BlacklistSource;
 
 static void join_path(char *out, size_t out_size, const char *dir, const char *name) {
     size_t n = strlen(dir);
@@ -160,51 +164,67 @@ static void parse_blacklist(const char *json, u64 application_id, BlacklistSourc
     }
 }
 
-static void check_source(const char *root, u64 application_id, BlacklistSource *out) {
+static char *load_from(const char *root) {
     char path[FS_MAX_PATH];
-    if (!find_file(root, BL_FILE_NAME, path, sizeof(path), 0)) {
-        out->rc = RC_NOT_FOUND;
-        return;
-    }
-    char *json = read_text(path);
-    if (!json) {
-        out->rc = RC_IO;
-        return;
-    }
-    parse_blacklist(json, application_id, out);
-    free(json);
+    return find_file(root, BL_FILE_NAME, path, sizeof(path), 0) ? read_text(path) : NULL;
 }
 
-static Result mount_system_data(void) {
-    return romfsMountFromDataArchive(BL_SYSTEM_DATA_ID, NcmStorageId_BuiltInSystem, MOUNT_DATA);
+static char *load_system_copy(void) {
+    if (R_FAILED(romfsMountFromDataArchive(BL_SYSTEM_DATA_ID, NcmStorageId_BuiltInSystem, MOUNT_DATA)))
+        return NULL;
+    char *json = load_from(MOUNT_DATA ":/");
+    romfsUnmount(MOUNT_DATA);
+    return json;
 }
 
-static Result mount_bcat_save(void) {
+static char *load_bcat_copy(void) {
     FsSaveDataAttribute attr;
     memset(&attr, 0, sizeof(attr));
     attr.system_save_data_id = BL_BCAT_SAVE_ID;
     attr.save_data_type = FsSaveDataType_SystemBcat;
 
     FsFileSystem fs;
-    Result rc = fsOpenReadOnlySaveDataFileSystem(&fs, FsSaveDataSpaceId_System, &attr);
-    if (R_FAILED(rc)) return rc;
-    if (fsdevMountDevice(MOUNT_SAVE, fs) == -1) return RC_IO;
-    return 0;
+    if (R_FAILED(fsOpenReadOnlySaveDataFileSystem(&fs, FsSaveDataSpaceId_System, &attr)))
+        return NULL;
+    if (fsdevMountDevice(MOUNT_SAVE, fs) == -1) {
+        fsFsClose(&fs);
+        return NULL;
+    }
+    char *json = load_from(MOUNT_SAVE ":/");
+    fsdevUnmountDevice(MOUNT_SAVE);
+    return json;
 }
 
-void blacklist_check(u64 application_id, BlacklistStatus *out) {
-    memset(out, 0, sizeof(*out));
-    out->system.list_version = out->bcat.list_version = -1;
+static char *g_system_json, *g_bcat_json;
 
-    out->system.rc = mount_system_data();
-    if (R_SUCCEEDED(out->system.rc)) {
-        check_source(MOUNT_DATA ":/", application_id, &out->system);
-        romfsUnmount(MOUNT_DATA);
+void blacklist_lookup(u64 application_id, BlacklistEntry *out) {
+    static bool loaded = false;
+    if (!loaded) {
+        g_system_json = load_system_copy();
+        g_bcat_json = load_bcat_copy();
+        loaded = true;
     }
 
-    out->bcat.rc = mount_bcat_save();
-    if (R_SUCCEEDED(out->bcat.rc)) {
-        check_source(MOUNT_SAVE ":/", application_id, &out->bcat);
-        fsdevUnmountDevice(MOUNT_SAVE);
+    memset(out, 0, sizeof(*out));
+    out->required_version = -1;
+
+    // The console uses whichever readable copy has the higher list version.
+    BlacklistSource system = {0}, bcat = {0};
+    const BlacklistSource *active = NULL;
+    if (g_system_json) {
+        parse_blacklist(g_system_json, application_id, &system);
+        active = &system;
+    }
+    if (g_bcat_json) {
+        parse_blacklist(g_bcat_json, application_id, &bcat);
+        if (!active || bcat.list_version > active->list_version) active = &bcat;
+    }
+    if (!active) return;
+
+    out->readable = true;
+    out->listed = active->record_count > 0;
+    if (out->listed) {
+        out->required_version = active->required_version;
+        snprintf(out->type, sizeof(out->type), "%s", active->type);
     }
 }

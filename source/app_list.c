@@ -136,6 +136,12 @@ static void load_entry(AppEntry *e, NsApplicationControlData *ctrl, NacpStruct *
         have_key = true;
     } else if (R_SUCCEEDED(content_get_latest_key(id, &key, &storage))) {
         have_key = true;
+    } else if (R_SUCCEEDED(content_get_game_card_key(id, &key))) {
+        // A downgraded physical game: the card holds the only content left, and NS
+        // lookups can fail for it, so the name and version come from the card itself.
+        have_key = true;
+        storage = NcmStorageId_GameCard;
+        e->on_game_card = true;
     }
 
     if (load_nacp(e, have_key ? &key : NULL, storage, ctrl, nacp)) {
@@ -144,8 +150,15 @@ static void load_entry(AppEntry *e, NsApplicationControlData *ctrl, NacpStruct *
     }
 
     e->name_found = e->name[0] != '\0';
-    if (!e->name_found)
+    if (!e->name_found && !content_load_name(id, e->name, sizeof(e->name)))
         snprintf(e->name, sizeof(e->name), "%016lX", id);
+
+    // NS storage lookups read the game's actual content (game cards included); the cache-only
+    // lookup doesn't prove the files are there. NS v2 only goes untried (left at 0) when the
+    // NS storage lookup already succeeded.
+    e->content_found = have_key
+        || R_SUCCEEDED(e->lookup_rc[LOOKUP_NS_STORAGE]) || R_SUCCEEDED(e->lookup_rc[LOOKUP_NS_V2]);
+    blacklist_lookup(id, &e->blacklist);
 
     if (R_FAILED(avmGetLaunchRequiredVersion(id, &e->launch_required)))
         e->launch_required = 0;
@@ -153,6 +166,10 @@ static void load_entry(AppEntry *e, NsApplicationControlData *ctrl, NacpStruct *
     static UpdateList backups;
     content_list_backups(id, &backups);
     e->backup_count = backups.count;
+
+    // Backups made before names were saved: store it now, while it can still be read.
+    if (e->name_found && e->backup_count > 0 && !content_has_saved_name(id))
+        content_save_name(id, e->name);
 }
 
 static int compare_names(const void *a, const void *b) {

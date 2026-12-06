@@ -46,7 +46,9 @@ The game kaiHEN is running through can't be changed while it's in use. To change
 - **Upgrading from 2.0.x:** backups in the old `sdmc:/switch/VersionForge/backups/` folder are moved to the new folder automatically the first time you open 2.1.0.
 - **If a game still asks for an update** after downgrading, restart the console. If it keeps asking, open the game in VersionForge and choose **Let this version start**.
 - **Playing with the newer update again** makes the console require it again. Downgrading again clears it.
-- **Some games are required by Nintendo itself.** If **Details** shows the game on Nintendo's blacklist, VersionForge can't lift that requirement.
+- **"A new update is available"** when you start a game online is Nintendo's normal update offer, not a block: choose **Start Software**. Turn off automatic software updates in System Settings so the console doesn't download the update again by itself.
+- **Some games are blocked by Nintendo's blacklist** below a certain update (Tears of the Kingdom, for example). VersionForge shows this as **Blacklisted** and warns you before a downgrade, but it can't change the blacklist itself. Clear the game's entry with a blacklist tool so 1.0.0 can start.
+- **Files not found** means VersionForge can't find the game in system memory, on the SD card or on a game card. Insert the game card, or download an archived game again, and reopen VersionForge.
 
 ## How it works
 

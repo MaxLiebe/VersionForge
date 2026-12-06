@@ -2,17 +2,19 @@
 
 #include <switch.h>
 
+// One game's entry in the launch blacklist the console currently uses.
 typedef struct {
-    Result rc;              // 0 if the list was read
-    long list_version;      // top-level "version", -1 if missing
-    int record_count;       // records naming this application
-    char type[48];          // "type" of the first matching record
-    long required_version;  // its application.version, -1 if absent
-} BlacklistSource;
+    bool readable;          // false if neither copy of the blacklist could be read
+    bool listed;            // the game has an entry
+    long required_version;  // raw version the entry requires, -1 if it names none
+    char type[48];          // the entry's "type"
+} BlacklistEntry;
 
-typedef struct {
-    BlacklistSource system;
-    BlacklistSource bcat;
-} BlacklistStatus;
+// Reads the blacklist on first use and keeps it for the rest of the run.
+void blacklist_lookup(u64 application_id, BlacklistEntry *out);
 
-void blacklist_check(u64 application_id, BlacklistStatus *out);
+// True when the entry stops this installed version from starting.
+static inline bool blacklist_blocks(const BlacklistEntry *e, u32 installed_version) {
+    if (!e->listed) return false;
+    return e->required_version < 0 || (u64)e->required_version > installed_version;
+}

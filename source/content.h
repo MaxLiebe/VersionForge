@@ -42,6 +42,14 @@ Result content_init(void);
 void content_exit(void);
 
 Result content_get_latest_key(u64 id, NcmContentMetaKey *out_key, NcmStorageId *out_storage);
+// Read-only lookup on the inserted game card. Game cards are never written to.
+Result content_get_game_card_key(u64 application_id, NcmContentMetaKey *out_key);
+
+// The game's name, kept next to its backups so it still shows once the update
+// (which may be the only installed content, e.g. for game cards) is gone.
+void content_save_name(u64 application_id, const char *name);
+bool content_has_saved_name(u64 application_id);
+bool content_load_name(u64 application_id, char *out, size_t out_size);
 Result content_read_nacp(const NcmContentMetaKey *key, NcmStorageId storage, NacpStruct *out);
 
 Result content_list_updates(u64 application_id, UpdateList *out);
